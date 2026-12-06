@@ -1,4 +1,5 @@
 """PY-C3R: панель над kino.db (films, views, restorations)."""
+from enum import Enum
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -6,14 +7,78 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
+from google import genai
+from pydantic import BaseModel, Field
 
 DB = Path(__file__).parent / "kino.db"
 KOD = "PY-C3R"
 SLICE_OD, SLICE_DO = 1930, 1969
 ROZDILNOSTI = ["2K", "4K", "8K"]
+MODEL = "gemini-3.5-flash-lite"
 
 st.set_page_config(page_title=f"{KOD} · Кіно", layout="wide")
 
+
+# ---------- AI-частина: схема відповіді, інструкція, виклик моделі ----------
+
+class Tonalnist(str, Enum):
+    POZYTYVNYI = "позитивний"
+    NEITRALNYI = "нейтральний"
+    NEHATYVNYI = "негативний"
+
+
+class Audytoria(str, Enum):
+    VSIM = "всім"
+    POCINOVUVACHAM = "поціновувачам"
+    NIKOMU = "нікому"
+    VAZHKO_SKAZATY = "важко сказати"
+
+
+class MoyaAnaliz(BaseModel):
+    pidstava: str = Field(description="дослівна цитата з відгуку, на якій ґрунтується висновок")
+    tonalnist: Tonalnist
+    audytoria: Audytoria = Field(
+        description="кому автор радить фільм; «важко сказати», якщо з тексту не зрозуміло",
+    )
+    temy: list[str] = Field(
+        min_length=2, max_length=4,
+        description="2-4 теми, яких торкається відгук",
+    )
+    mistyt_spoiler: bool = Field(
+        description="чи розкриває відгук сюжетні повороти",
+    )
+
+
+SYSTEM = """Ти аналітик відгуків про фільми. Працюєш українською.
+Спирайся тільки на текст відгуку. Якщо оцінки в тексті немає — поверни null.
+Жодних пояснень поза полями схеми."""
+
+
+@st.cache_resource                       # клієнт — ресурс, а не дані
+def klijent():
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+def analiz_moya(text: str) -> MoyaAnaliz | None:
+    """Повертає розібраний об'єкт або None — але ніколи не кидає виняток."""
+    try:
+        resp = klijent().models.generate_content(
+            model=MODEL,
+            contents=f"Відгук про фільм:\n{text}",
+            config={
+                "system_instruction": SYSTEM,
+                "response_mime_type": "application/json",
+                "response_schema": MoyaAnaliz,
+                "temperature": 0.0,
+                "max_output_tokens": 400,
+            },
+        )
+        return resp.parsed
+    except Exception:
+        return None
+
+
+# ---------- База даних ----------
 
 @st.cache_resource
 def zyednannya() -> sqlite3.Connection:
@@ -71,6 +136,8 @@ def ryadky_restavratsiy(rik_vid, rik_do, rezhysery):
     return pd.read_sql(zapyt, zyednannya(), params=params)
 
 
+# ---------- Сторінка ----------
+
 st.title(f"{KOD} · Кіно: панель над базою даних")
 
 rik_min, rik_max, rezhysery_vsi, filmy_dict = dovidnyky()
@@ -93,7 +160,9 @@ c1, c2 = st.columns(2)
 c1.metric("Сумарна кількість глядачів (поточна вибірка)", int(df["glyadachiv"].sum()))
 c2.metric("Фільмів у вибірці", len(df))
 
-tab_dani, tab_grafiky, tab_forma = st.tabs(["Дані", "Графіки", "Додати реставрацію"])
+tab_dani, tab_grafiky, tab_forma, tab_ai = st.tabs(
+    ["Дані", "Графіки", "Додати реставрацію", "Аналіз відгуку"]
+)
 
 with tab_dani:
     if df.empty:
@@ -157,3 +226,25 @@ with tab_forma:
                 )
                 st.cache_data.clear()
                 st.rerun()
+
+with tab_ai:
+    st.subheader("Аналіз відгуку")
+
+    with st.form("vidhuk"):
+        text = st.text_area("Ваш відгук про фільм")
+        rozibraty = st.form_submit_button("Розібрати")
+
+    if rozibraty and text.strip():
+        with st.spinner("Модель читає відгук…"):
+            r = analiz_moya(text)
+        if r is None:
+            st.warning("Не вдалося отримати розбір від моделі. "
+                       "Решта застосунку працює як раніше — спробуйте пізніше.")
+        else:
+            st.metric("Тональність", r.tonalnist.value)
+            st.write("**Підстава:**", f"«{r.pidstava}»")
+            st.write("**Аудиторія:**", r.audytoria.value)
+            st.write("**Теми:**", ", ".join(r.temy))
+            st.write("**Містить спойлер:**", "так" if r.mistyt_spoiler else "ні")
+    elif rozibraty:
+        st.info("Спершу введіть текст відгуку.")
